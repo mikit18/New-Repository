@@ -1,0 +1,129 @@
+
+import os
+import asyncio
+import aiohttp
+import sqlite3
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+
+TOKEN = os.environ["BOT_TOKEN"]
+API = "https://toncenter.com/api/v3/nft/transfers"
+DB = "nft_radar.db"
+
+def init_db():
+    with sqlite3.connect(DB) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY)")
+
+def users():
+    with sqlite3.connect(DB) as db:
+        return [x[0] for x in db.execute("SELECT id FROM users")]
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_chat.id
+    with sqlite3.connect(DB) as db:
+        db.execute("INSERT OR IGNORE INTO users VALUES (?)", (uid,))
+    await update.message.reply_text(
+        "🔥 NFT RADAR активовано!\n"
+        "Відстежую NFT-перекази мережі TON.\n\n"
+        "/status — стан бота\n/test — тест"
+    )
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🟢 NFT Radar працює!")
+
+async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🚀 Тестове повідомлення NFT Radar!")
+
+async def monitor(app):
+    headers = {}
+    key = os.getenv("TON_API_KEY")
+    if key:
+        headers["X-API-Key"] = key
+
+    # Починаємо з поточного часу, щоб не надсилати стару історію
+    last_time = int(__import__("time").time())
+
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                params = {
+                    "start_utime": last_time,
+                    "limit": 100,
+                    "sort": "asc"
+                }
+
+                async with session.get(
+                    API, params=params, headers=headers, timeout=30
+                ) as response:
+                    response.raise_for_status()
+                    data = await response.json()
+
+                transfers = data.get("nft_transfers", [])
+
+                for item in transfers:
+                    timestamp = item.get("transaction_now", last_time)
+                    last_time = max(last_time, int(timestamp))
+
+                    tx = item.get("transaction_hash", "")
+                    nft = item.get("nft_address", "")
+                    owner = item.get("new_owner", "")
+                    old_owner = item.get("old_owner", "")
+
+                    event_id = f"{tx}:{nft}"
+
+                    with sqlite3.connect(DB) as db:
+                        cursor = db.execute(
+                            "INSERT OR IGNORE INTO seen VALUES (?)",
+                            (event_id,)
+                        )
+                        if cursor.rowcount == 0:
+                            continue
+
+                    if not nft:
+                        continue
+
+                    kind = (
+                        "🆕 МОЖЛИВИЙ ВИПУСК NFT"
+                        if not old_owner or old_owner == "0"
+                        else "🎁 ПЕРЕДАЧА NFT"
+                    )
+
+                    message = (
+                        f"{kind}\n\n"
+                        f"💎 NFT: {nft}\n"
+                        f"👤 Новий власник: {owner}\n"
+                        f"🔗 https://tonviewer.com/{nft}"
+                    )
+
+                    for uid in users():
+                        try:
+                            await app.bot.send_message(uid, message)
+                        except Exception as e:
+                            print("Send error:", e)
+
+            except Exception as e:
+                print("Monitor error:", e)
+
+            await asyncio.sleep(15)
+
+async def post_init(app):
+    init_db()
+    app.create_task(monitor(app))
+
+def main():
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("test", test))
+
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
